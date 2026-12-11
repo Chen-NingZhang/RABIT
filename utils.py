@@ -1,9 +1,12 @@
-"""Reproducibility and runtime utility helpers for RABIT."""
+"""Reproducibility, deterministic SHA-256 seeding, and runtime utility helpers for RABIT."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import random
+from typing import Any
 
 import numpy as np
 import torch
@@ -13,6 +16,12 @@ def print_args(args) -> None:
     """Print parsed configuration key-value pairs."""
     for key, value in vars(args).items():
         print(f"{key}: {value}")
+
+
+def stable_seed(*parts: Any) -> int:
+    """Derive a deterministic 32-bit integer seed from structured identifiers via SHA-256."""
+    payload = json.dumps(list(parts), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return int(hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8], 16)
 
 
 def set_random_seed(seed: int) -> None:

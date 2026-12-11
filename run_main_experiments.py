@@ -53,6 +53,8 @@ def make_dataset_args(dataset_id: str, data_root: Path | None = None) -> argpars
     args.seqlen_ingredient_behavior = 16
     args.seqlen_target_behavior = 4
     args.num_heads = 8
+    args.num_workers = 0
+    args.drop_last = False
     args.show_progress = False
     return args
 

@@ -1,10 +1,14 @@
-"""Training, optimization, degree-bias initialization, and fold evaluation engine for RABIT."""
+"""Deterministic training, degree-bias initialization, sampling plan, and fold evaluation engine for RABIT."""
 
 from __future__ import annotations
 
+import gc
+import hashlib
 import json
+import math
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+import time
+from typing import Any, Callable, Dict, List, Tuple
 
 import numpy as np
 import torch
@@ -16,10 +20,21 @@ from config import CODE_DIR
 from dataset import DataModule, InteractionDataset
 from metrics import auc_stats, basic_stats, count_parameters, format_mean_std, pooled_metrics
 from model import InteractionModel
-from utils import set_random_seed
+from utils import set_random_seed, stable_seed
 
 
 device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+
+
+def parameter_digest(model: torch.nn.Module) -> str:
+    """Compute SHA-256 digest over all named parameter shapes and contiguous tensor bytes."""
+    hasher = hashlib.sha256()
+    for name, tensor in model.named_parameters():
+        arr = np.ascontiguousarray(tensor.detach().cpu().numpy())
+        hasher.update(name.encode("utf-8"))
+        hasher.update(str(arr.shape).encode("utf-8"))
+        hasher.update(arr.tobytes())
+    return hasher.hexdigest()
 
 
 def make_optimizer(model: torch.nn.Module, args) -> optim.Optimizer:
@@ -94,27 +109,30 @@ def evaluate(
     }
 
 
-def make_train_loader(
-    args,
+def build_sampling_plan(
     data_module: DataModule,
-    fold: Dict[str, Any],
-    epoch: int,
-    seed_offset: int = 0,
-) -> Tuple[DataLoader, int]:
-    """Sample training negatives for one epoch and build the PyTorch DataLoader."""
-    rng = np.random.default_rng(args.seed + seed_offset + 100_000 * epoch)
-    negative_count = int(len(fold["pos_train"]) * args.train_negative_ratio)
-    negatives = data_module.sample_negatives(fold, negative_count, rng)
-    train_fold = data_module.make_train_fold(fold, negatives)
-    train_set = InteractionDataset(data_module, train_fold, "train")
-    loader = DataLoader(
-        train_set,
-        batch_size=args.batch_size,
-        shuffle=True,
-        drop_last=args.drop_last,
-        num_workers=args.num_workers,
-    )
-    return loader, len(negatives)
+    fold_id: int,
+    seed: int | None = None,
+    epochs: int | None = None,
+) -> Dict[str, np.ndarray]:
+    """Precompute per-epoch 1:1 negative samples and deterministic sample permutations via SHA-256 seeds."""
+    fold = data_module.folds[fold_id]
+    active_seed = int(data_module.args.seed if seed is None else seed)
+    num_epochs = int(data_module.args.epochs if epochs is None else epochs)
+    plans: Dict[str, np.ndarray] = {
+        "pos_train": fold["pos_train"].astype(np.int32),
+        "test_pairs": fold["test_pairs"].astype(np.int32),
+    }
+    for epoch in range(1, num_epochs + 1):
+        count = int(len(fold["pos_train"]) * data_module.args.train_negative_ratio)
+        rng = np.random.default_rng(stable_seed("negative", active_seed, int(fold_id), int(epoch)))
+        negatives = data_module.sample_negatives(fold, count, rng).astype(np.int32)
+        order = np.random.default_rng(stable_seed("order", active_seed, int(fold_id), int(epoch))).permutation(
+            len(fold["pos_train"]) + count
+        ).astype(np.int32)
+        plans[f"negative_{epoch:02d}"] = negatives
+        plans[f"order_{epoch:02d}"] = order
+    return plans
 
 
 def make_model(args, data_module: DataModule, fold: Dict[str, Any]) -> InteractionModel:
@@ -171,66 +189,127 @@ def train_epoch(
     return avg_loss, basic_stats(train_scores, train_labels, args.threshold)
 
 
-def train_one_fold(args, data_module: DataModule, repeat_id: int, fold_id: int) -> Dict[str, Any]:
-    """Train and evaluate RABIT on a single cross-validation fold."""
-    fold = data_module.folds[fold_id]
-    test_set = InteractionDataset(data_module, fold, "test")
-    test_loader = DataLoader(
-        test_set,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-    )
+def train_one_fold(
+    args,
+    data_module: DataModule,
+    repeat_id: int,
+    fold_id: int,
+    *,
+    fold_override: Dict[str, Any] | None = None,
+    plan: Dict[str, np.ndarray] | None = None,
+    model_builder_fn: Callable[[Any, DataModule, Dict[str, Any]], InteractionModel] | None = None,
+    reference_model_fn: Callable[[Any, DataModule, Dict[str, Any]], InteractionModel] | None = None,
+    dataset_builder_fn: Callable[..., InteractionDataset] | None = None,
+    tag: str = "RABIT",
+) -> Dict[str, Any]:
+    """Train and evaluate RABIT on a single cross-validation fold using the locked deterministic protocol."""
+    seed = int(args.seed)
+    fold = fold_override if fold_override is not None else data_module.folds[fold_id]
+    active_plan = plan if plan is not None else build_sampling_plan(data_module, fold_id, seed=seed, epochs=args.epochs)
 
-    model = make_model(args, data_module, fold)
-    print(f"repeat={repeat_id + 1:02d} fold={fold_id + 1:02d} trainable_params={count_parameters(model)}")
-    optimizer = make_optimizer(model, args)
+    init_seed = stable_seed("model", seed, fold_id)
+    if reference_model_fn is not None:
+        set_random_seed(init_seed)
+        ref_digest = parameter_digest(reference_model_fn(args, data_module, fold))
+    else:
+        ref_digest = None
+
+    set_random_seed(init_seed)
+    builder = model_builder_fn if model_builder_fn is not None else make_model
+    model = builder(args, data_module, fold)
+    if ref_digest is not None and parameter_digest(model) != ref_digest:
+        raise RuntimeError(f"Initial parameter weights for {tag} differ from reference Full RABIT.")
+
+    total_params = sum(p.numel() for p in model.parameters())
+    active_params = count_parameters(model)
+    optimizer = make_optimizer(model, model.args)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(args.epochs, 1))
     loss_fn = torch.nn.BCEWithLogitsLoss()
+    shared_state: Dict[str, Any] = {}
 
-    eval_margin = max(int(getattr(args, "eval_margin", args.epochs)), 1)
-    best = {"auroc": 0.0, "aupr": 0.0, "acc": 0.0, "epoch": 0}
-    best_predictions = None
-
+    started = time.perf_counter()
     for epoch in range(1, args.epochs + 1):
-        train_loader, negative_count = make_train_loader(args, data_module, fold, epoch)
+        negatives = active_plan[f"negative_{epoch:02d}"]
+        pairs = np.concatenate([active_plan["pos_train"], negatives], axis=0)
+        labels = np.concatenate(
+            [
+                np.ones(len(active_plan["pos_train"]), dtype=np.float32),
+                np.zeros(len(negatives), dtype=np.float32),
+            ]
+        )
+        order = active_plan[f"order_{epoch:02d}"]
+        if dataset_builder_fn is not None:
+            train_ds = dataset_builder_fn(data_module, fold, "train", seed, fold_id, pairs[order], labels[order], shared_state)
+        else:
+            train_ds = InteractionDataset(
+                data_module,
+                fold,
+                "train",
+                pairs=pairs[order],
+                labels=labels[order],
+                shuffle=False,
+                precompute=True,
+            )
+        gen = torch.Generator().manual_seed(stable_seed("loader", seed, fold_id, epoch))
+        train_loader = DataLoader(
+            train_ds,
+            batch_size=args.batch_size,
+            shuffle=False,
+            num_workers=getattr(args, "num_workers", 0),
+            drop_last=getattr(args, "drop_last", False),
+            generator=gen,
+        )
         iterator = (
             tqdm(
                 train_loader,
                 desc=f"Train repeat {repeat_id + 1} fold {fold_id + 1} epoch {epoch}",
                 leave=False,
             )
-            if args.show_progress
+            if getattr(args, "show_progress", False)
             else train_loader
         )
-        train_loss, train_stats = train_epoch(model, iterator, optimizer, loss_fn, args)
+        train_loss, _ = train_epoch(model, iterator, optimizer, loss_fn, model.args)
+        if not math.isfinite(train_loss):
+            raise RuntimeError(f"Non-finite training loss in {tag} repeat={repeat_id + 1} fold={fold_id + 1} epoch={epoch}")
         scheduler.step()
+        del train_loader, train_ds
 
-        should_eval = (epoch == args.epochs) or (epoch % eval_margin == 0)
-        if should_eval:
-            eval_stats, predictions = evaluate(model, test_loader, args, desc="Test")
-            if best_predictions is None or eval_stats["aupr"] >= best["aupr"]:
-                best = {
-                    "auroc": eval_stats["auroc"],
-                    "aupr": eval_stats["aupr"],
-                    "acc": eval_stats["acc"],
-                    "epoch": epoch,
-                }
-                best_predictions = predictions
-            print(
-                f"repeat={repeat_id + 1:02d} fold={fold_id + 1:02d} epoch={epoch:03d} "
-                f"neg_n={negative_count} loss={train_loss:.4f} "
-                f"train_acc={train_stats['acc']:.4f} test_acc={eval_stats['acc']:.4f} "
-                f"auroc={eval_stats['auroc']:.4f} aupr={eval_stats['aupr']:.4f}"
-            )
+    if dataset_builder_fn is not None:
+        test_ds = dataset_builder_fn(data_module, fold, "test", seed, fold_id, None, None, shared_state)
+    else:
+        test_ds = InteractionDataset(data_module, fold, "test", shuffle=False, precompute=True)
+    test_gen = torch.Generator().manual_seed(stable_seed("test_loader", seed, fold_id))
+    test_loader = DataLoader(
+        test_ds,
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=getattr(args, "num_workers", 0),
+        generator=test_gen,
+    )
+    eval_stats, predictions = evaluate(model, test_loader, model.args, desc="Test")
+    elapsed = time.perf_counter() - started
+
+    print(
+        f"[{tag}] repeat={repeat_id + 1:02d} fold={fold_id + 1:02d} epoch={args.epochs:03d} "
+        f"ACC={eval_stats['acc']:.4f} AUC={eval_stats['auroc']:.4f} AUPR={eval_stats['aupr']:.4f} ({elapsed:.1f}s)",
+        flush=True,
+    )
+    del model, optimizer, scheduler, test_ds, test_loader
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     return {
         "fold": fold_id + 1,
-        "best_epoch": best["epoch"],
-        "auroc": best["auroc"],
-        "aupr": best["aupr"],
-        "acc": best["acc"],
-        "predictions": best_predictions,
+        "best_epoch": args.epochs,
+        "epoch": args.epochs,
+        "auroc": float(eval_stats["auroc"]),
+        "aupr": float(eval_stats["aupr"]),
+        "acc": float(eval_stats["acc"]),
+        "seconds": float(elapsed),
+        "parameters": int(total_params),
+        "active_parameters": int(active_params),
+        "predictions": predictions,
     }
 
 
@@ -299,8 +378,8 @@ def save_repeat_results(
 
 
 def run_one_repeat(args, repeat_id: int, run_tag: str) -> Dict[str, Any]:
-    """Execute one K-fold cross-validation repetition with deterministic seeding."""
-    repeat_seed = args.seed + repeat_id
+    """Execute one K-fold cross-validation repetition with deterministic SHA-256 seeding."""
+    repeat_seed = int(args.seed) + int(repeat_id)
     args.seed = repeat_seed
     set_random_seed(repeat_seed)
     print(f"========== repeat {repeat_id + 1}/{args.repeats}, seed={repeat_seed} ==========")
